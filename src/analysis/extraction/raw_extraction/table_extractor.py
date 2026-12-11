@@ -12,6 +12,21 @@ from analysis.extraction.raw_extraction.text_extractor import (
 
 logger = logging.getLogger(__name__)
 
+# Thresholds for by the table detectors
+RULE_MAX_HEIGHT = 4
+RULE_MIN_WIDTH = 100
+VLINE_MAX_WIDTH = 4
+VLINE_MIN_HEIGHT = 20
+RULE_END_TOLERANCE = 25
+RULE_MAX_GAP = 500
+MIN_RULES = 2
+RULE_TABLE_MARGIN = 10
+VLINE_TOLERANCE = 5
+MIN_VLINES_FOR_GRID = 2
+HEADER_ROW_HEIGHT = 15
+MIN_COLS = 2
+MIN_FILL_RATIO = 0.20
+
 def find_table_description(table_bbox, text_blocks, priority_side=None):
     """
     Locates the caption or description for a table by analyzing the spatial relationship
@@ -119,7 +134,7 @@ def extract_tables(
             logger.error(f"Failed to extract table data: {e}")
             continue
 
-        if tab.col_count < 2:
+        if tab.col_count < MIN_COLS:
             continue
 
         if tab.row_count <= 3:
@@ -158,7 +173,7 @@ def extract_tables(
             filled_cells = sum(1 for row in cleaned_data for cell in row if cell != "")
             fill_ratio = filled_cells / total_cells
 
-            if fill_ratio < 0.20:
+            if fill_ratio < MIN_FILL_RATIO:
                 continue
 
         total_chars = sum(len(cell) for row in cleaned_data for cell in row)
@@ -212,7 +227,7 @@ def extract_apa_tables(
     horizontal_lines = []
     for d in drawings:
         rect = fitz.Rect(d["rect"])
-        if rect.height <= 4 and rect.width > 100:
+        if rect.height <= RULE_MAX_HEIGHT and rect.width > RULE_MIN_WIDTH:
             horizontal_lines.append(rect)
 
     horizontal_lines = sorted(horizontal_lines, key=lambda r: r.y0)
@@ -236,8 +251,11 @@ def extract_apa_tables(
         for j, other_line in enumerate(horizontal_lines[i + 1 :], start=i + 1):
             if j in used_lines:
                 continue
-            if abs(line.x0 - other_line.x0) < 25 and abs(line.x1 - other_line.x1) < 25:
-                if other_line.y0 - current_group[-1].y0 < 500:
+            if (
+                abs(line.x0 - other_line.x0) < RULE_END_TOLERANCE
+                and abs(line.x1 - other_line.x1) < RULE_END_TOLERANCE
+            ):
+                if other_line.y0 - current_group[-1].y0 < RULE_MAX_GAP:
                     prev_y1 = current_group[-1].y1
                     has_caption_between = any(
                         prev_y1 + 2 < cy0 and cy1 < other_line.y0 - 2
@@ -248,18 +266,18 @@ def extract_apa_tables(
                     current_group.append(other_line)
                     used_lines.add(j)
 
-        if len(current_group) >= 2:
-            top_y = current_group[0].y0 - 10
-            bottom_y = current_group[-1].y1 + 10
-            min_x = min(line.x0 for line in current_group) - 10
-            max_x = max(line.x1 for line in current_group) + 10
+        if len(current_group) >= MIN_RULES:
+            top_y = current_group[0].y0 - RULE_TABLE_MARGIN
+            bottom_y = current_group[-1].y1 + RULE_TABLE_MARGIN
+            min_x = min(line.x0 for line in current_group) - RULE_TABLE_MARGIN
+            max_x = max(line.x1 for line in current_group) + RULE_TABLE_MARGIN
             apa_rect = fitz.Rect(min_x, top_y, max_x, bottom_y)
             grouped_table_rects.append(apa_rect)
 
     vertical_lines = []
     for d in drawings:
         r = fitz.Rect(d["rect"])
-        if r.width <= 4 and r.height > 20:
+        if r.width <= VLINE_MAX_WIDTH and r.height > VLINE_MIN_HEIGHT:
             vertical_lines.append(r)
 
     for apa_rect in grouped_table_rects:
@@ -267,9 +285,9 @@ def extract_apa_tables(
             vlines_inside = [
                 v for v in vertical_lines
                 if v.x0 >= apa_rect.x0 and v.x1 <= apa_rect.x1
-                and v.y0 >= apa_rect.y0 - 5 and v.y1 <= apa_rect.y1 + 5
+                and v.y0 >= apa_rect.y0 - VLINE_TOLERANCE and v.y1 <= apa_rect.y1 + VLINE_TOLERANCE
             ]
-            if len(vlines_inside) >= 2:
+            if len(vlines_inside) >= MIN_VLINES_FOR_GRID:
                 continue
 
             if _overlaps_tables(apa_rect, existing_table_bboxes):
@@ -299,15 +317,12 @@ def extract_captioned_rule_tables(
     Extracts APA-style tables whose caption is very close to the table - extarcting description sererately
     """
     caption_prefixes = ("tabela", "tab.", "tab ", "tabele", "table", "tablica", "rysunek", "rys.", "figure", "fig.")
-    margin = 10
-
+    rects = [fitz.Rect(d["rect"]) for d in drawings]
     horizontal_lines = sorted(
-        (fitz.Rect(d["rect"]) for d in drawings if fitz.Rect(d["rect"]).height <= 4 and fitz.Rect(d["rect"]).width > 100),
+        (r for r in rects if r.height <= RULE_MAX_HEIGHT and r.width > RULE_MIN_WIDTH),
         key=lambda r: r.y0,
     )
-    vertical_lines = [
-        fitz.Rect(d["rect"]) for d in drawings if fitz.Rect(d["rect"]).width <= 4 and fitz.Rect(d["rect"]).height > 20
-    ]
+    vertical_lines = [r for r in rects if r.width <= VLINE_MAX_WIDTH and r.height > VLINE_MIN_HEIGHT]
 
     captions = []
     for block in cur_page.text_blocks:
@@ -325,13 +340,16 @@ def extract_captioned_rule_tables(
         for j, other_line in enumerate(horizontal_lines[i + 1 :], start=i + 1):
             if j in used_lines:
                 continue
-            if abs(line.x0 - other_line.x0) < 25 and abs(line.x1 - other_line.x1) < 25:
-                if other_line.y0 - group[-1].y0 < 500:
+            if (
+                abs(line.x0 - other_line.x0) < RULE_END_TOLERANCE
+                and abs(line.x1 - other_line.x1) < RULE_END_TOLERANCE
+            ):
+                if other_line.y0 - group[-1].y0 < RULE_MAX_GAP:
                     if any(group[-1].y1 < cap.y0 < other_line.y0 for cap in captions):
                         break
                     group.append(other_line)
                     used_lines.add(j)
-        if len(group) >= 2:
+        if len(group) >= MIN_RULES:
             groups.append(group)
 
     def caption_in(strip):
@@ -342,10 +360,10 @@ def extract_captioned_rule_tables(
         try:
             first_line, last_line = group[0], group[-1]
             rect = fitz.Rect(
-                min(line.x0 for line in group) - margin,
-                first_line.y0 - margin,
-                max(line.x1 for line in group) + margin,
-                last_line.y1 + margin,
+                min(line.x0 for line in group) - RULE_TABLE_MARGIN,
+                first_line.y0 - RULE_TABLE_MARGIN,
+                max(line.x1 for line in group) + RULE_TABLE_MARGIN,
+                last_line.y1 + RULE_TABLE_MARGIN,
             )
             if caption_in(fitz.Rect(rect.x0, rect.y0, rect.x1, first_line.y0)):
                 rect.y0 = first_line.y0
@@ -354,9 +372,10 @@ def extract_captioned_rule_tables(
 
             vlines_inside = [
                 v for v in vertical_lines
-                if v.x0 >= rect.x0 and v.x1 <= rect.x1 and v.y0 >= rect.y0 - 5 and v.y1 <= rect.y1 + 5
+                if v.x0 >= rect.x0 and v.x1 <= rect.x1
+                and v.y0 >= rect.y0 - VLINE_TOLERANCE and v.y1 <= rect.y1 + VLINE_TOLERANCE
             ]
-            if len(vlines_inside) >= 2:
+            if len(vlines_inside) >= MIN_VLINES_FOR_GRID:
                 continue
 
             if _overlaps_tables(rect, list(existing_table_bboxes) + found_bboxes):
@@ -403,7 +422,7 @@ def _read_rule_table(page: fitz.Page, rect: fitz.Rect):
 
     words.sort(key=lambda w: w[1])
     top_y = words[0][1]
-    header_words = [w for w in words if w[1] < top_y + 15]
+    header_words = [w for w in words if w[1] < top_y + HEADER_ROW_HEIGHT]
     header_words.sort(key=lambda w: w[0])
 
     col_dividers = [rect.x0 - 10]
@@ -421,7 +440,7 @@ def _read_rule_table(page: fitz.Page, rect: fitz.Rect):
     col_dividers.append(rect.x1 + 10)
 
     num_cols = len(col_dividers) - 1
-    if num_cols < 2:
+    if num_cols < MIN_COLS:
         return None
 
     words.sort(key=lambda w: (w[1], w[0]))
@@ -477,7 +496,7 @@ def _read_rule_table(page: fitz.Page, rect: fitz.Rect):
     total_cells = len(final_data) * num_cols if final_data else 0
     if total_cells > 0:
         filled_cells = sum(1 for row in final_data for cell in row if cell != "")
-        if (filled_cells / total_cells) < 0.20:
+        if (filled_cells / total_cells) < MIN_FILL_RATIO:
             return None
 
     return final_data, num_cols
@@ -623,7 +642,7 @@ def extract_lineless_tables(
 
                 words.sort(key=lambda w: w[1])
                 top_y = words[0][1]
-                header_words = [w for w in words if w[1] < top_y + 15]
+                header_words = [w for w in words if w[1] < top_y + HEADER_ROW_HEIGHT]
                 header_words.sort(key=lambda w: w[0])
 
                 col_dividers = [0]
@@ -641,7 +660,7 @@ def extract_lineless_tables(
                 col_dividers.append(cur_page.width)
 
                 num_cols = len(col_dividers) - 1
-                if num_cols < 2:
+                if num_cols < MIN_COLS:
                     continue
 
                 words.sort(key=lambda w: (w[1], w[0]))
@@ -699,7 +718,7 @@ def extract_lineless_tables(
                     filled_cells = sum(
                         1 for row in final_data for cell in row if cell != ""
                     )
-                    if (filled_cells / total_cells) < 0.20:
+                    if (filled_cells / total_cells) < MIN_FILL_RATIO:
                         continue
 
                 actual_y0 = min(w[1] for w in words)
