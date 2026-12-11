@@ -27,6 +27,7 @@ from analysis.extraction.raw_extraction.image_extractor import (
 
 from analysis.extraction.raw_extraction.table_extractor import (
     extract_apa_tables,
+    extract_captioned_rule_tables,
     extract_lineless_tables,
     extract_tables,
 )
@@ -181,12 +182,16 @@ def extractPDF(file_path: str) -> DocumentData:
             page, drawings, cur_page, table_bboxes, detected_priority
         )
 
-        existing_for_lineless = table_bboxes + apa_bboxes
+        rule_bboxes, detected_priority = extract_captioned_rule_tables(
+            page, drawings, cur_page, table_bboxes + apa_bboxes, detected_priority
+        )
+
+        existing_for_lineless = table_bboxes + apa_bboxes + rule_bboxes
         lineless_bboxes, detected_priority = extract_lineless_tables(
             page, cur_page, existing_for_lineless, detected_priority
         )
 
-        all_table_bboxes = table_bboxes + apa_bboxes + lineless_bboxes
+        all_table_bboxes = table_bboxes + apa_bboxes + rule_bboxes + lineless_bboxes
         if all_table_bboxes:
             blank_page = False
         detected_img_priority = extract_vector_graphics(

@@ -91,6 +91,7 @@ def _init_language_tools():
             _TOOL_PL.disabled_rules.add('ZBIEG_NAWIASOW')
             _TOOL_PL.disabled_categories.add('CASING')
             _TOOL_PL.disabled_rules.add('DYWIZ')
+            _TOOL_PL.disabled_rules.add('MNOZENIE')
         except Exception as e:
             logger.exception("Failed to initialize LanguageTool PL")
             _TOOL_PL = None

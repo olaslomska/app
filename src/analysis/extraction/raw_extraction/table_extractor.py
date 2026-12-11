@@ -272,129 +272,235 @@ def extract_apa_tables(
             if len(vlines_inside) >= 2:
                 continue
 
-            is_duplicate = False
-            for existing_rect in existing_table_bboxes:
-                intersect = apa_rect & existing_rect
-                if intersect.is_valid and not intersect.is_empty:
-                    overlap_area = intersect.width * intersect.height
-                    if (
-                        overlap_area
-                        / min(
-                            apa_rect.width * apa_rect.height,
-                            existing_rect.width * existing_rect.height + 0.001,
-                        )
-                        > 0.15
-                    ):
-                        is_duplicate = True
-                        break
-            if is_duplicate:
+            if _overlaps_tables(apa_rect, existing_table_bboxes):
                 continue
 
-            words = page.get_text("words", clip=apa_rect)
-            if not words:
+            table = _read_rule_table(page, apa_rect)
+            if table is None:
                 continue
 
-            words.sort(key=lambda w: w[1])
-            top_y = words[0][1]
-            header_words = [w for w in words if w[1] < top_y + 15]
-            header_words.sort(key=lambda w: w[0])
-
-            col_dividers = [apa_rect.x0 - 10]
-            last_x1 = -999
-            is_first = True
-            for w in header_words:
-                if is_first:
-                    is_first = False
-                    last_x1 = w[2]
-                    continue
-
-                if w[0] > last_x1 + 8:
-                    col_dividers.append((last_x1 + w[0]) / 2)
-                last_x1 = max(last_x1, w[2])
-            col_dividers.append(apa_rect.x1 + 10)
-
-            num_cols = len(col_dividers) - 1
-            if num_cols < 2:
-                continue
-
-            words.sort(key=lambda w: (w[1], w[0]))
-            lines = []
-            current_line = []
-            last_y = -999
-            for w in words:
-                if abs(w[1] - last_y) > 4:
-                    if current_line:
-                        current_line.sort(key=lambda x: x[0])
-                        lines.append(current_line)
-                    current_line = [w]
-                    last_y = w[1]
-                else:
-                    current_line.append(w)
-            if current_line:
-                current_line.sort(key=lambda x: x[0])
-                lines.append(current_line)
-
-            grid = []
-            for line in lines:
-                row_data = [""] * num_cols
-                for w in line:
-                    c_idx = num_cols - 1
-                    for c in range(num_cols):
-                        if w[0] < col_dividers[c + 1]:
-                            c_idx = c
-                            break
-                    row_data[c_idx] += fix_latex(w[4]) + " "
-                grid.append([cell.strip() for cell in row_data])
-
-            final_data = []
-            for row in grid:
-                if not any(row):
-                    continue
-                if not final_data:
-                    final_data.append(row)
-                    continue
-
-                if row[0] == "":
-                    for c in range(num_cols):
-                        if row[c]:
-                            prev = final_data[-1][c]
-                            if prev and prev.endswith("-"):
-                                final_data[-1][c] = prev[:-1] + row[c]
-                            elif prev:
-                                final_data[-1][c] = prev + " " + row[c]
-                            else:
-                                final_data[-1][c] = row[c]
-                else:
-                    final_data.append(row)
-
-            total_cells = len(final_data) * num_cols if final_data else 0
-            if total_cells > 0:
-                filled_cells = sum(1 for row in final_data for cell in row if cell != "")
-                if (filled_cells / total_cells) < 0.20:
-                    continue
-
-            description, found_side = find_table_description(
-                apa_rect, cur_page.text_blocks, priority_side
-            )
-            if description and priority_side is None:
-                priority_side = found_side
-
+            priority_side = _append_rule_table(apa_rect, *table, cur_page, priority_side)
             apa_bboxes.append(apa_rect)
-            cur_page.tables.append(
-                TableInfo(
-                    bbox=(apa_rect.x0, apa_rect.y0, apa_rect.x1, apa_rect.y1),
-                    row_count=len(final_data),
-                    col_count=num_cols,
-                    description=description,
-                    data=final_data,
-                    table_type="apa",
-                )
-            )
             logger.info("Extracted APA table successfully.")
         except Exception as e:
             logger.error(f"Failed to process potential APA table: {e}")
 
     return apa_bboxes, priority_side
+
+
+def extract_captioned_rule_tables(
+    page: fitz.Page,
+    drawings: list,
+    cur_page: PageData,
+    existing_table_bboxes: list,
+    priority_side=None,
+) -> tuple[list, str]:
+    """
+    Extracts APA-style tables whose caption is very close to the table - extarcting description sererately
+    """
+    caption_prefixes = ("tabela", "tab.", "tab ", "tabele", "table", "tablica", "rysunek", "rys.", "figure", "fig.")
+    margin = 10
+
+    horizontal_lines = sorted(
+        (fitz.Rect(d["rect"]) for d in drawings if fitz.Rect(d["rect"]).height <= 4 and fitz.Rect(d["rect"]).width > 100),
+        key=lambda r: r.y0,
+    )
+    vertical_lines = [
+        fitz.Rect(d["rect"]) for d in drawings if fitz.Rect(d["rect"]).width <= 4 and fitz.Rect(d["rect"]).height > 20
+    ]
+
+    captions = []
+    for block in cur_page.text_blocks:
+        text = " ".join(span.text for line in block.lines for span in line.spans).strip().lower()
+        if text.startswith(caption_prefixes):
+            captions.append(fitz.Rect(block.bbox))
+
+    groups = []
+    used_lines = set()
+    for i, line in enumerate(horizontal_lines):
+        if i in used_lines:
+            continue
+        group = [line]
+        used_lines.add(i)
+        for j, other_line in enumerate(horizontal_lines[i + 1 :], start=i + 1):
+            if j in used_lines:
+                continue
+            if abs(line.x0 - other_line.x0) < 25 and abs(line.x1 - other_line.x1) < 25:
+                if other_line.y0 - group[-1].y0 < 500:
+                    if any(group[-1].y1 < cap.y0 < other_line.y0 for cap in captions):
+                        break
+                    group.append(other_line)
+                    used_lines.add(j)
+        if len(group) >= 2:
+            groups.append(group)
+
+    def caption_in(strip):
+        return any(cap.intersects(strip) for cap in captions)
+
+    found_bboxes = []
+    for group in groups:
+        try:
+            first_line, last_line = group[0], group[-1]
+            rect = fitz.Rect(
+                min(line.x0 for line in group) - margin,
+                first_line.y0 - margin,
+                max(line.x1 for line in group) + margin,
+                last_line.y1 + margin,
+            )
+            if caption_in(fitz.Rect(rect.x0, rect.y0, rect.x1, first_line.y0)):
+                rect.y0 = first_line.y0
+            if caption_in(fitz.Rect(rect.x0, last_line.y1, rect.x1, rect.y1)):
+                rect.y1 = last_line.y1
+
+            vlines_inside = [
+                v for v in vertical_lines
+                if v.x0 >= rect.x0 and v.x1 <= rect.x1 and v.y0 >= rect.y0 - 5 and v.y1 <= rect.y1 + 5
+            ]
+            if len(vlines_inside) >= 2:
+                continue
+
+            if _overlaps_tables(rect, list(existing_table_bboxes) + found_bboxes):
+                continue
+
+            table = _read_rule_table(page, rect)
+            if table is None:
+                continue
+
+            priority_side = _append_rule_table(rect, *table, cur_page, priority_side)
+            found_bboxes.append(rect)
+            logger.info("Extracted APA table with a caption next to its rule successfully.")
+        except Exception as e:
+            logger.error(f"Failed to process potential APA table with a caption next to its rule: {e}")
+
+    return found_bboxes, priority_side
+
+
+def _overlaps_tables(rect: fitz.Rect, table_bboxes: list) -> bool:
+    """True when the area covers more than 15% of the smaller of itself and a table already extracted."""
+    for existing_rect in table_bboxes:
+        intersect = rect & existing_rect
+        if intersect.is_valid and not intersect.is_empty:
+            overlap_area = intersect.width * intersect.height
+            if (
+                overlap_area / min(
+                    rect.width * rect.height,
+                    existing_rect.width * existing_rect.height + 0.001,
+                )
+                > 0.15
+            ):
+                return True
+    return False
+
+
+def _read_rule_table(page: fitz.Page, rect: fitz.Rect):
+    """
+    Reads the cells of a table ruled only by horizontal lines. The columns come from the gaps in its first row,
+    a line with nothing in the first column continues the cells of the row above.
+    """
+    words = page.get_text("words", clip=rect)
+    if not words:
+        return None
+
+    words.sort(key=lambda w: w[1])
+    top_y = words[0][1]
+    header_words = [w for w in words if w[1] < top_y + 15]
+    header_words.sort(key=lambda w: w[0])
+
+    col_dividers = [rect.x0 - 10]
+    last_x1 = -999
+    is_first = True
+    for w in header_words:
+        if is_first:
+            is_first = False
+            last_x1 = w[2]
+            continue
+
+        if w[0] > last_x1 + 8:
+            col_dividers.append((last_x1 + w[0]) / 2)
+        last_x1 = max(last_x1, w[2])
+    col_dividers.append(rect.x1 + 10)
+
+    num_cols = len(col_dividers) - 1
+    if num_cols < 2:
+        return None
+
+    words.sort(key=lambda w: (w[1], w[0]))
+    lines = []
+    current_line = []
+    last_y = -999
+    for w in words:
+        if abs(w[1] - last_y) > 4:
+            if current_line:
+                current_line.sort(key=lambda x: x[0])
+                lines.append(current_line)
+            current_line = [w]
+            last_y = w[1]
+        else:
+            current_line.append(w)
+    if current_line:
+        current_line.sort(key=lambda x: x[0])
+        lines.append(current_line)
+
+    grid = []
+    for line in lines:
+        row_data = [""] * num_cols
+        for w in line:
+            c_idx = num_cols - 1
+            for c in range(num_cols):
+                if w[0] < col_dividers[c + 1]:
+                    c_idx = c
+                    break
+            row_data[c_idx] += fix_latex(w[4]) + " "
+        grid.append([cell.strip() for cell in row_data])
+
+    final_data = []
+    for row in grid:
+        if not any(row):
+            continue
+        if not final_data:
+            final_data.append(row)
+            continue
+
+        if row[0] == "":
+            for c in range(num_cols):
+                if row[c]:
+                    prev = final_data[-1][c]
+                    if prev and prev.endswith("-"):
+                        final_data[-1][c] = prev[:-1] + row[c]
+                    elif prev:
+                        final_data[-1][c] = prev + " " + row[c]
+                    else:
+                        final_data[-1][c] = row[c]
+        else:
+            final_data.append(row)
+
+    total_cells = len(final_data) * num_cols if final_data else 0
+    if total_cells > 0:
+        filled_cells = sum(1 for row in final_data for cell in row if cell != "")
+        if (filled_cells / total_cells) < 0.20:
+            return None
+
+    return final_data, num_cols
+
+
+def _append_rule_table(rect: fitz.Rect, final_data: list, num_cols: int, cur_page: PageData, priority_side):
+    """Finds the caption of a table ruled only by horizontal lines and appends the table to the page; returns the
+    priority side, set by the first caption found."""
+    description, found_side = find_table_description(rect, cur_page.text_blocks, priority_side)
+    if description and priority_side is None:
+        priority_side = found_side
+
+    cur_page.tables.append(
+        TableInfo(
+            bbox=(rect.x0, rect.y0, rect.x1, rect.y1),
+            row_count=len(final_data),
+            col_count=num_cols,
+            description=description,
+            data=final_data,
+            table_type="apa",
+        )
+    )
+    return priority_side
 
 
 def extract_lineless_tables(
